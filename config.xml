@@ -6,10 +6,21 @@
 		required_version="2.3" />
 	<content src="index.html" />
 	<feature name="http://tizen.org/feature/screen.size.normal.1080.1920" />
-	<icon src="noun-live-tv-3548799.png" />
+	<icon src="app_icon.png" />
 	<tizen:metadata
 		key="http://tizen.org/metadata/app_ui_type/base_screen_resolution"
 		value="extensive" />
+	<!-- Declaring any CSP replaces Tizen's default (`default-src *; script-src
+	     'self'; style-src 'self'; object-src 'none'`) outright, so every
+	     directive the app needs has to be listed here.
+	     media-src must name `blob:` explicitly: a CSP `*` wildcard does not
+	     match the blob:/data:/filesystem: schemes, so under the default policy
+	     the blob: URL that hls.js hands to <video> via MSE was refused with
+	     "Media load rejected by URL safety check" — every channel played black.
+	     script-src stays 'self' (hls.js is bundled, nothing loads remotely);
+	     style-src needs 'unsafe-inline' because main.js assigns element
+	     .style properties directly. -->
+	<tizen:content-security-policy>default-src * data: blob:; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src * data:; media-src * blob: data:; connect-src *; object-src 'none'</tizen:content-security-policy>
 	<name>TVapp</name>
 	<tizen:privilege name="http://tizen.org/privilege/internet" />
 	<tizen:privilege name="http://tizen.org/privilege/tv.inputdevice" />

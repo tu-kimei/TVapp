@@ -11,14 +11,28 @@ document.addEventListener('DOMContentLoaded', function () {
     var TOAST_MS = 3000;
     var FETCH_TIMEOUT_MS = 15000;
 
-    // Bundled locally (playlists/index.country.m3u) rather than fetched from
-    // iptv-org.github.io at runtime — the channel list then works even when
-    // the device/simulator has no route to that host. Individual channel
-    // streams still play from their own (live, external) servers, same as
-    // any playlist.
-    var DEFAULT_PLAYLIST = { id: 'default', name: 'IPTV-ORG Countries', url: 'playlists/index.country.m3u' };
+    // Bundled locally (playlists/vmttv.m3u) rather than fetched over the
+    // network at runtime — the channel list then works even when the
+    // device/simulator has no route to that host. Individual channel streams
+    // still play from their own (live, external) servers, same as any
+    // playlist. VMTTV_URL is the same catalog upstream, offered as a one-tap
+    // quick-add in Settings for when the bundled snapshot has gone stale.
+    var DEFAULT_PLAYLIST = { id: 'default', name: 'VMT TV (Việt Nam)', url: 'playlists/vmttv.m3u' };
 
-    var IPTV_ORG_URL = 'https://iptv-org.github.io/iptv/index.country.m3u';
+    var VMTTV_URL = 'https://raw.githubusercontent.com/vuminhthanh12/vuminhthanh12/refs/heads/main/vmttv';
+
+    // Category display order. The upstream playlist lists groups in no useful
+    // order, and a plain alphabetical sort buries VTV/HTV/SCTV underneath the
+    // emoji-prefixed sports relays ("🔴 ⚽ ...") that sort before letters — so
+    // the Vietnamese broadcasters are pinned to the front explicitly, then the
+    // Vietnamese live/event groups. Anything not named here keeps sorting
+    // alphabetically, after these, so a renamed or new upstream group still
+    // shows up rather than disappearing.
+    var CATEGORY_PRIORITY = [
+        'VTV', 'VTVcab', 'SCTV', 'HTV', 'HTVC', 'Địa phương',
+        'Giải Trí', 'Thể Thao', '🌐| Thiết yếu',
+        'Sự Kiện TV360', 'Sự Kiện VTVPrime', 'LIVE EVENTS 🔴'
+    ];
 
     // Custom D-pad keyboard (not the Tizen IME). Query-string characters
     // (?&=%) must sit on this always-visible punctuation row — IPTV playlist
@@ -49,6 +63,8 @@ document.addEventListener('DOMContentLoaded', function () {
         zapContext: 'category',  // 'category' | 'favorites'
         zapList: [],
         hls: null,
+        dash: null,
+        stallTimeoutId: null,
         overlayTimeoutId: null,
         toastTimeoutId: null,
         keyboardBuffer: 'http://'
@@ -178,8 +194,9 @@ document.addEventListener('DOMContentLoaded', function () {
     function currentRailRow() {
         if (document.getElementById('screen-categories').classList.contains('active') ||
             document.getElementById('screen-category-channels').classList.contains('active')) return 1;
-        if (document.getElementById('screen-donate').classList.contains('active')) return 2;
-        if (document.getElementById('screen-settings').classList.contains('active')) return 3;
+        if (document.getElementById('screen-favorites').classList.contains('active')) return 2;
+        if (document.getElementById('screen-donate').classList.contains('active')) return 3;
+        if (document.getElementById('screen-settings').classList.contains('active')) return 4;
         return 0;
     }
 
@@ -246,6 +263,7 @@ document.addEventListener('DOMContentLoaded', function () {
         showScreen(id);
         document.getElementById('navHome').classList.toggle('active', id === 'screen-grid');
         document.getElementById('navCategories').classList.toggle('active', id === 'screen-categories' || id === 'screen-category-channels');
+        document.getElementById('navFavorites').classList.toggle('active', id === 'screen-favorites');
         document.getElementById('navDonate').classList.toggle('active', id === 'screen-donate');
         document.getElementById('navSettings').classList.toggle('active', id === 'screen-settings');
 
@@ -254,8 +272,13 @@ document.addEventListener('DOMContentLoaded', function () {
         } else if (id === 'screen-categories') {
             renderCategoriesScreen();
             Focus.setZone(state.categories.length ? 'categoriesGrid' : 'iconRail', state.categories.length ? 0 : 1, 0);
+        } else if (id === 'screen-favorites') {
+            renderFavoritesScreen();
+            // With no favourites there is nothing focusable on the screen, so
+            // focus stays on the rail rather than vanishing.
+            Focus.setZone(visibleFavorites().length ? 'favoritesGrid' : 'iconRail', visibleFavorites().length ? 0 : 2, 0);
         } else if (id === 'screen-donate') {
-            Focus.setZone('iconRail', 2, 0);
+            Focus.setZone('iconRail', 3, 0);
         } else if (id === 'screen-settings') {
             renderPlaylistList();
             Focus.setZone('playlistList', 0, 0);
@@ -264,12 +287,15 @@ document.addEventListener('DOMContentLoaded', function () {
 
     document.getElementById('navHome').addEventListener('click', function () { switchToScreen('screen-grid'); });
     document.getElementById('navCategories').addEventListener('click', function () { switchToScreen('screen-categories'); });
+    document.getElementById('navFavorites').addEventListener('click', function () { switchToScreen('screen-favorites'); });
     document.getElementById('navDonate').addEventListener('click', function () { switchToScreen('screen-donate'); });
     document.getElementById('navSettings').addEventListener('click', function () { switchToScreen('screen-settings'); });
 
     Focus.zones.iconRail = {
         getMatrix: function () {
-            return [[document.getElementById('navHome')], [document.getElementById('navCategories')], [document.getElementById('navDonate')], [document.getElementById('navSettings')]];
+            return [[document.getElementById('navHome')], [document.getElementById('navCategories')],
+                    [document.getElementById('navFavorites')], [document.getElementById('navDonate')],
+                    [document.getElementById('navSettings')]];
         },
         onEdge: function (dir) {
             if (dir !== 'right') return;
@@ -289,6 +315,14 @@ document.addEventListener('DOMContentLoaded', function () {
 
     // ==========================================================================
     // M3U parsing
+    //
+    // #EXTVLCOPT:http-user-agent is deliberately NOT honoured. User-Agent is a
+    // forbidden header name, so neither XHR nor fetch can set it — the platform
+    // rejects the attempt outright ("Refused to set unsafe header User-Agent"),
+    // and that applies to hls.js's xhrSetup and dash.js's request modifiers
+    // too. Verified against the servers this playlist points at: they return
+    // the same 307 -> 200 with a valid token whether the header is sent or not,
+    // so the directive is vestigial (carried over from Kodi configs).
     // ==========================================================================
     function parseM3U(text) {
         var lines = text.split(/\r?\n/);
@@ -313,6 +347,22 @@ document.addEventListener('DOMContentLoaded', function () {
                     tvgId: attrs['tvg-id'] || '',
                     tvgCountry: attrs['tvg-country'] || ''
                 };
+            } else if (line.indexOf('#KODIPROP:') === 0) {
+                // Kodi's inputstream.adaptive directives, which this playlist
+                // uses to mark its DASH channels and carry their ClearKey keys.
+                // Anything else (Widevine/PlayReady license servers) is left
+                // alone — those need a real license server, not a local key.
+                if (pending) {
+                    var prop = line.slice('#KODIPROP:'.length);
+                    var eq = prop.indexOf('=');
+                    if (eq > 0) {
+                        var pKey = prop.slice(0, eq).trim();
+                        var pVal = prop.slice(eq + 1).trim();
+                        if (pKey === 'inputstream.adaptive.manifest_type') pending.manifestType = pVal.toLowerCase();
+                        else if (pKey === 'inputstream.adaptive.license_type') pending.licenseType = pVal.toLowerCase();
+                        else if (pKey === 'inputstream.adaptive.license_key') pending.licenseKey = pVal;
+                    }
+                }
             } else if (line.indexOf('#') !== 0) {
                 if (pending) { pending.url = line; channels.push(pending); pending = null; }
             }
@@ -323,6 +373,13 @@ document.addEventListener('DOMContentLoaded', function () {
     // Categories are grouped per source playlist (not merged across
     // playlists that happen to share a group-title) so multiple active
     // playlists stay visually separate, per playlist, on the Categories screen.
+    // Index in CATEGORY_PRIORITY, or one past the end for groups not listed —
+    // so unlisted groups all tie and fall through to the alphabetical compare.
+    function categoryRank(name) {
+        var i = CATEGORY_PRIORITY.indexOf(name);
+        return i === -1 ? CATEGORY_PRIORITY.length : i;
+    }
+
     function rebuildCategories() {
         var order = [];
         var byPlaylist = {};
@@ -338,7 +395,10 @@ document.addEventListener('DOMContentLoaded', function () {
         state.categories = [];
         order.forEach(function (pid) {
             var groups = Object.keys(byPlaylist[pid]).map(function (k) { return byPlaylist[pid][k]; })
-                .sort(function (a, b) { return a.name.localeCompare(b.name); });
+                .sort(function (a, b) {
+                    var ra = categoryRank(a.name), rb = categoryRank(b.name);
+                    return ra !== rb ? ra - rb : a.name.localeCompare(b.name);
+                });
             state.categories = state.categories.concat(groups);
         });
         state.activeCategoryIndex = 0;
@@ -553,6 +613,9 @@ document.addEventListener('DOMContentLoaded', function () {
         }
         saveFavorites();
         renderFavoritesRow();
+        // Keep the Favorites screen in step when a channel is un-starred while
+        // that screen is the one on display.
+        if (document.getElementById('screen-favorites').classList.contains('active')) renderFavoritesScreen();
         updateFavoriteButton();
     }
 
@@ -602,6 +665,26 @@ document.addEventListener('DOMContentLoaded', function () {
         getMatrix: function () { return [Array.prototype.slice.call(document.querySelectorAll('#favoritesRow .channel-tile'))]; }
     };
     leftEdgeToRail('favoritesRow');
+
+    // The heart in the rail opens this: the same favourites as the row on the
+    // home screen, but as a full wrapping grid, since that row only shows as
+    // many as fit on one line.
+    function renderFavoritesScreen() {
+        var grid = document.getElementById('favoritesGrid');
+        grid.innerHTML = '';
+
+        var visible = visibleFavorites();
+        document.getElementById('favoritesEmpty').hidden = visible.length > 0;
+
+        visible.forEach(function (ch) {
+            grid.appendChild(buildChannelTile(ch, function () { playChannel(ch, 'favorites'); }));
+        });
+    }
+
+    Focus.zones.favoritesGrid = {
+        getMatrix: function () { return rowsByLayout(Array.prototype.slice.call(document.querySelectorAll('#favoritesGrid .channel-tile'))); }
+    };
+    leftEdgeToRail('favoritesGrid');
 
     // ==========================================================================
     // Rendering — Categories browse screen. A two-column alphabetical list:
@@ -695,9 +778,28 @@ document.addEventListener('DOMContentLoaded', function () {
     // ==========================================================================
     // Shared channel tile builder
     // ==========================================================================
+    // What this app can actually play, decided from the playlist entry alone:
+    //   'ok'          HLS, or DASH with no DRM — plays.
+    //   'drm'         DASH carrying ClearKey keys. Plays only while those keys
+    //                 still match the stream; live channels rotate them, and
+    //                 when they have, the picture never starts. Worth a warning
+    //                 badge but not worth blocking — some of them do work.
+    //   'unsupported' FLV and anything else. There is no player for these here,
+    //                 so they can never play and the tile is not clickable.
+    function channelSupport(ch) {
+        var url = (ch.url || '').split('?')[0].toLowerCase();
+        var isDash = ch.manifestType === 'mpd' || /\.mpd$/.test(url);
+        if (isDash) return (ch.licenseType === 'clearkey' && ch.licenseKey) ? 'drm' : 'ok';
+        if (/\.flv$/.test(url)) return 'unsupported';
+        if (ch.manifestType && ch.manifestType !== 'hls') return 'unsupported';
+        return 'ok';
+    }
+
     function buildChannelTile(ch, onClick) {
+        var support = channelSupport(ch);
+
         var tile = document.createElement('button');
-        tile.className = 'channel-tile';
+        tile.className = 'channel-tile' + (support === 'unsupported' ? ' tile-unsupported' : '');
         tile.tabIndex = -1;
         tile.__channel = ch;
 
@@ -709,6 +811,12 @@ document.addEventListener('DOMContentLoaded', function () {
             thumb.appendChild(fallbackLetter(ch.name));
         }
         thumb.appendChild(liveBadge());
+        if (support !== 'ok') {
+            var warn = document.createElement('div');
+            warn.className = 'support-badge' + (support === 'drm' ? ' support-drm' : '');
+            warn.textContent = support === 'drm' ? 'DRM' : 'N/A';
+            thumb.appendChild(warn);
+        }
         if (isFavorited(ch)) {
             var star = document.createElement('div');
             star.className = 'fav-badge';
@@ -722,7 +830,12 @@ document.addEventListener('DOMContentLoaded', function () {
 
         tile.appendChild(thumb);
         tile.appendChild(nameEl);
-        tile.addEventListener('click', onClick);
+        // Still focusable, so D-pad travel across the grid does not develop
+        // holes — it just says why instead of opening a player that would sit
+        // on a black screen for 12 seconds before the watchdog spoke up.
+        tile.addEventListener('click', support === 'unsupported'
+            ? function () { showToast('This channel\'s format is not supported'); }
+            : onClick);
         return tile;
     }
 
@@ -803,12 +916,12 @@ document.addEventListener('DOMContentLoaded', function () {
         addRow.addEventListener('click', function () { openAddPlaylistScreen(null); });
         list.appendChild(addRow);
 
-        if (!state.playlists.some(function (p) { return p.url === IPTV_ORG_URL; })) {
+        if (!state.playlists.some(function (p) { return p.url === VMTTV_URL; })) {
             var openChannelsRow = document.createElement('button');
             openChannelsRow.className = 'playlist-row add-row';
             openChannelsRow.tabIndex = -1;
-            openChannelsRow.textContent = '+ Add IPTV-ORG Open Channels';
-            openChannelsRow.addEventListener('click', addIptvOrgPlaylist);
+            openChannelsRow.textContent = '+ Thêm VMT TV (bản mới nhất online)';
+            openChannelsRow.addEventListener('click', addVmtTvPlaylist);
             list.appendChild(openChannelsRow);
         }
     }
@@ -845,8 +958,8 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
-    function addIptvOrgPlaylist() {
-        var newPl = { id: 'pl_' + Date.now(), name: deriveNameFromUrl(IPTV_ORG_URL), url: IPTV_ORG_URL };
+    function addVmtTvPlaylist() {
+        var newPl = { id: 'pl_' + Date.now(), name: 'VMT TV (online)', url: VMTTV_URL };
         state.playlists.push(newPl);
         state.activePlaylistIds.push(newPl.id);
         savePlaylists();
@@ -991,11 +1104,94 @@ document.addEventListener('DOMContentLoaded', function () {
         playChannel(list[idx], state.zapContext);
     }
 
+    // ClearKey keys arrive from #KODIPROP as colon-separated hex
+    // ("<kid>:<key>", comma-separated for more than one) — Kodi's format.
+    // dash.js wants them base64url-encoded, the same encoding the EME ClearKey
+    // JWK set uses.
+    function hexToBase64Url(hex) {
+        var bytes = '';
+        for (var i = 0; i + 1 < hex.length; i += 2) {
+            bytes += String.fromCharCode(parseInt(hex.substr(i, 2), 16));
+        }
+        return btoa(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    }
+
+    // { "<kid base64url>": "<key base64url>" } for dash.js, or null when the
+    // channel carries no usable ClearKey pair.
+    //
+    // This playlist uses two different license_key encodings, so both are
+    // handled: 55 channels give colon-separated hex ("<kid>:<key>"), and 10
+    // give a ready-made EME ClearKey JWK set whose kid/k are already base64url
+    // (and whose key order varies, so they are read by name, not position).
+    function clearKeysFor(ch) {
+        if (ch.licenseType !== 'clearkey' || !ch.licenseKey) return null;
+        var raw = ch.licenseKey.trim();
+        var keys = {};
+        var found = false;
+
+        if (raw.charAt(0) === '{') {
+            var jwk;
+            try { jwk = JSON.parse(raw); } catch (e) { return null; }
+            (jwk && jwk.keys ? jwk.keys : []).forEach(function (k) {
+                if (!k || !k.kid || !k.k) return;
+                keys[k.kid] = k.k;
+                found = true;
+            });
+            return found ? keys : null;
+        }
+
+        raw.split(',').forEach(function (pair) {
+            var parts = pair.trim().split(':');
+            if (parts.length !== 2) return;
+            var kid = parts[0].trim(), key = parts[1].trim();
+            if (!/^[0-9a-fA-F]+$/.test(kid) || !/^[0-9a-fA-F]+$/.test(key)) return;
+            keys[hexToBase64Url(kid)] = hexToBase64Url(key);
+            found = true;
+        });
+        return found ? keys : null;
+    }
+
+    // A channel that never advances past its first frame is the common failure
+    // here and it is otherwise silent: segments keep downloading, the video
+    // element reports a size, and the screen just stays black. That happens
+    // whenever a DRM-protected stream's keys have rotated away from the ones
+    // the playlist carries, and equally for an HLS URL whose server has gone
+    // away. Watch the playhead instead of trusting player error events, which
+    // for the DRM case only report a license-server error we deliberately
+    // ignore (ClearKey is meant to make that request unnecessary).
+    var STALL_TIMEOUT_MS = 12000;
+
+    function armStallWatchdog() {
+        clearStallWatchdog();
+        var startedAt = videoPlayer.currentTime;
+        state.stallTimeoutId = setTimeout(function () {
+            state.stallTimeoutId = null;
+            if (videoPlayer.currentTime <= startedAt || videoPlayer.readyState < 3) {
+                showToast('This channel could not be played');
+            }
+        }, STALL_TIMEOUT_MS);
+    }
+
+    function clearStallWatchdog() {
+        if (state.stallTimeoutId) { clearTimeout(state.stallTimeoutId); state.stallTimeoutId = null; }
+    }
+
+    function destroyPlayers() {
+        clearStallWatchdog();
+        if (state.hls) { state.hls.destroy(); state.hls = null; }
+        if (state.dash) {
+            // reset() detaches the media element too, which matters because the
+            // next channel may hand the same <video> to a different player.
+            try { state.dash.reset(); } catch (e) { /* already torn down */ }
+            state.dash = null;
+        }
+    }
+
     function startPlayback() {
         var ch = state.nowPlaying;
         if (!ch) return;
 
-        if (state.hls) { state.hls.destroy(); state.hls = null; }
+        destroyPlayers();
         videoPlayer.removeAttribute('src');
         videoPlayer.load();
 
@@ -1005,7 +1201,56 @@ document.addEventListener('DOMContentLoaded', function () {
         logoEl.style.backgroundImage = ch.logo ? ('url(' + JSON.stringify(ch.logo) + ')') : '';
         updateFavoriteButton();
 
-        if (Hls.isSupported()) {
+        // On Tizen, prefer the TV's own player: it decodes HLS in hardware,
+        // and hls.js would instead feed the stream through MSE as a blob: URL —
+        // which the platform refuses outright ("Media load rejected by URL
+        // safety check") unless media-src names blob:, and costs CPU even when
+        // allowed. Off-device this has to stay hls.js: desktop Chrome reports
+        // "maybe" from canPlayType for HLS but cannot actually play it.
+        // The `typeof` guard matters on both paths — a bare `Hls` reference
+        // throws if the script ever fails to load, killing playback before the
+        // native branch below can run.
+        var nativeHls = !!videoPlayer.canPlayType('application/vnd.apple.mpegurl');
+        var preferNative = nativeHls && !!window.tizen;
+
+        // DASH has to go through dash.js even on Tizen: the TV reports "maybe"
+        // from canPlayType('application/dash+xml'), but handing an .mpd straight
+        // to <video> fails with MEDIA_ERR_DECODE. dash.js drives MSE instead
+        // (fMP4 is supported there, unlike mpegts) and can apply the ClearKey
+        // keys this playlist ships inline via #KODIPROP.
+        var isDash = ch.manifestType === 'mpd' || /\.mpd($|\?)/i.test(ch.url);
+
+        if (isDash) {
+            if (typeof dashjs === 'undefined') { showToast('DASH playback is unavailable'); showOverlay(); return; }
+            state.dash = dashjs.MediaPlayer().create();
+            // Streams here routinely advertise PlayReady/Widevine as well, and
+            // dash.js tries those first (they come before ClearKey in its key
+            // system order). With no license server we can reach, that request
+            // 403s; leaving the default 3 retries only delays the failure by
+            // several seconds, so fail the license leg immediately and let the
+            // stall watchdog below report it.
+            state.dash.updateSettings({
+                streaming: { retryAttempts: { license: 0 }, retryIntervals: { license: 0 } }
+            });
+            var clearKeys = clearKeysFor(ch);
+            if (clearKeys) state.dash.setProtectionData({ 'org.w3.clearkey': { clearkeys: clearKeys } });
+            state.dash.on('error', function (e) {
+                var err = (e && e.error) || {};
+                // Streams that declare PlayReady/Widevine alongside ClearKey make
+                // dash.js try the license server too, which 403s with no license
+                // URL to call. Playback still runs off the ClearKey path, so only
+                // a non-DRM error means the channel is actually dead.
+                if (err.code === 114 && clearKeys) { console.warn('DASH DRM side-channel error (ignored):', err.message); return; }
+                console.error('dash.js error:', err);
+                showToast('This channel could not be played');
+            });
+            state.dash.initialize(videoPlayer, ch.url, true);
+            armStallWatchdog();
+            showOverlay();
+            return;
+        }
+
+        if (!preferNative && typeof Hls !== 'undefined' && Hls.isSupported()) {
             state.hls = new Hls();
             state.hls.loadSource(ch.url);
             state.hls.attachMedia(videoPlayer);
@@ -1017,13 +1262,22 @@ document.addEventListener('DOMContentLoaded', function () {
                 else if (data.type === Hls.ErrorTypes.MEDIA_ERROR) state.hls.recoverMediaError();
                 else showToast('This channel could not be played');
             });
-        } else if (videoPlayer.canPlayType('application/vnd.apple.mpegurl')) {
+        } else if (nativeHls) {
             videoPlayer.src = ch.url;
             videoPlayer.addEventListener('loadedmetadata', function () { videoPlayer.play(); }, { once: true });
+            // The native player reports failure only through the element, so
+            // without this a dead stream (or a .mpd/.flv entry this playlist
+            // also carries) would just sit on a black screen with no feedback.
+            videoPlayer.addEventListener('error', function () {
+                showToast('This channel could not be played');
+            }, { once: true });
         } else {
             showToast('HLS is not supported on this device');
+            showOverlay();
+            return;
         }
 
+        armStallWatchdog();
         showOverlay();
     }
 
@@ -1058,7 +1312,7 @@ document.addEventListener('DOMContentLoaded', function () {
     }
 
     function exitPlayerToGrid() {
-        if (state.hls) { state.hls.destroy(); state.hls = null; }
+        destroyPlayers();
         videoPlayer.removeAttribute('src');
         videoPlayer.load();
         switchToScreen('screen-grid');
@@ -1076,6 +1330,7 @@ document.addEventListener('DOMContentLoaded', function () {
             return;
         }
         if (document.getElementById('screen-settings').classList.contains('active')) { switchToScreen('screen-grid'); return; }
+        if (document.getElementById('screen-favorites').classList.contains('active')) { switchToScreen('screen-grid'); return; }
         if (document.getElementById('screen-donate').classList.contains('active')) { switchToScreen('screen-grid'); return; }
         if (document.getElementById('screen-categories').classList.contains('active')) { switchToScreen('screen-grid'); return; }
         showConfirm('Are you sure you want to exit the app?', 'Exit', function () {

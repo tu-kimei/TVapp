@@ -10,3 +10,11 @@
 # Ad-hoc/local build artifacts
 *.wgt
 !/TVapp.wgt
+
+# Signing material — Certificate Manager drops a copy of the author cert into
+# the project root when it creates a profile. The canonical pair lives in
+# ~/SamsungCertificate/<profile>/; a private key must never be committed, nor
+# packaged into the .wgt (exclude it in `tizen build-web -e`).
+*.p12
+*.pri
+*.csr

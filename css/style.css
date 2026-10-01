@@ -45,11 +45,24 @@ button {
 	z-index: 2;
 }
 
+/* The rail icons are circles, so they cannot use the generic .focused outline:
+   this engine (Chromium 69 on Tizen 5.5) draws `outline` as a rectangle and
+   ignores border-radius, which boxes a square around a round button. A
+   box-shadow ring does follow the radius. The background must also differ from
+   .rail-icon.active below — with both at #1a1a1a there was no way to tell "this
+   is the screen you're on" from "this is what pressing OK will open". */
 .rail-icon.focused {
-	transform: scale(1.15);
+	transform: scale(1.18);
 	outline: none;
-	box-shadow: none;
-	background: #1a1a1a;
+	color: #ffffff;
+	background: #343434;
+	box-shadow: 0 0 0 3px #ffffff, 0 0 24px rgba(255, 255, 255, 0.5);
+}
+
+/* Focused *and* current: keep the ring, tint it so the pair stays legible. */
+.rail-icon.focused.active {
+	background: #4a4a4a;
+	box-shadow: 0 0 0 3px #ffffff, 0 0 26px rgba(255, 255, 255, 0.65);
 }
 
 .favorite-btn.focused {
@@ -377,6 +390,37 @@ button {
 	color: #ffd23f;
 	font-size: 20px;
 	text-shadow: 0 0 6px rgba(0, 0, 0, 0.9);
+}
+
+/* Playability warning. Sits bottom-left so it clears the LIVE badge (top-left)
+   and the favourite star (top-right). "N/A" = no player for this format at all;
+   "DRM" = encrypted, plays only while the playlist's keys still match. */
+.support-badge {
+	position: absolute;
+	bottom: 8px;
+	left: 8px;
+	background: #6b6b6b;
+	color: #fff;
+	font-size: 11px;
+	font-weight: 700;
+	letter-spacing: 0.5px;
+	padding: 3px 7px;
+	border-radius: 3px;
+}
+
+.support-badge.support-drm {
+	background: #b4731a;
+}
+
+/* Dimmed, and greyscaled so a bright channel logo cannot still read as
+   "available" — this one can never play. */
+.tile-unsupported .tile-thumb {
+	opacity: 0.38;
+	filter: grayscale(1);
+}
+
+.tile-unsupported .tile-name {
+	color: #6c6c6c;
 }
 
 .tile-name {

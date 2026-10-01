@@ -21,13 +21,22 @@
 					<path fill="currentColor"
 						d="M4 4h7v7H4zM13 4h7v7h-7zM4 13h7v7H4zM13 13h7v7h-7z" /></svg>
 			</button>
-			<button class="rail-icon" id="navDonate" tabindex="-1"
-				title="Support">
+			<!-- Heart = Favorites. It used to open the donate screen, which no
+			     one reads a heart as on a TV; Support moved to the gift icon in
+			     the bottom group below. -->
+			<button class="rail-icon" id="navFavorites" tabindex="-1"
+				title="Favorites">
 				<svg viewBox="0 0 24 24" width="28" height="28">
 					<path fill="currentColor"
 						d="M12 21s-7.5-4.6-10.2-9.1C.2 9 1 5.6 4 4.1 6.3 3 8.9 3.7 12 6.5 15.1 3.7 17.7 3 20 4.1c3 1.5 3.8 4.9 2.2 7.4C19.5 16.4 12 21 12 21z" /></svg>
 			</button>
 			<div class="rail-spacer"></div>
+			<button class="rail-icon" id="navDonate" tabindex="-1"
+				title="Support">
+				<svg viewBox="0 0 24 24" width="28" height="28">
+					<path fill="currentColor"
+						d="M20 7h-2.2a3 3 0 0 0-.8-4 3 3 0 0 0-4 .4L12 4.6l-1-1.2a3 3 0 0 0-4-.4 3 3 0 0 0-.8 4H4a1 1 0 0 0-1 1v3h8V7h2v4h8V8a1 1 0 0 0-1-1zM4 13v7a1 1 0 0 0 1 1h6v-8zm9 8h6a1 1 0 0 0 1-1v-7h-7z" /></svg>
+			</button>
 			<button class="rail-icon" id="navSettings" tabindex="-1"
 				title="Settings">
 				<svg viewBox="0 0 24 24" width="28" height="28">
@@ -71,6 +80,14 @@
 			<section id="screen-category-channels" class="screen">
 				<h1 class="page-title" id="categoryChannelsTitle">Channels</h1>
 				<div class="channel-grid" id="categoryChannelsGrid"></div>
+			</section>
+
+			<!-- ===================== Favorites Screen ===================== -->
+			<section id="screen-favorites" class="screen">
+				<h1 class="page-title">Favorites</h1>
+				<p class="settings-hint" id="favoritesEmpty">No favorites yet
+					&mdash; press the Favorite button while watching a channel.</p>
+				<div class="channel-grid" id="favoritesGrid"></div>
 			</section>
 
 			<!-- ===================== Settings Screen ===================== -->
@@ -152,7 +169,16 @@
 	<!-- If your project already bundles hls.js locally (lib/hls.min.js), point this at that
      instead — Tizen Studio projects usually vendor their JS libs rather than pulling from
      a CDN at runtime. -->
-	<script src="https://cdn.jsdelivr.net/npm/hls.js@1/dist/hls.min.js"></script>
+	<!-- Bundled locally, not from a CDN: Tizen's Web Runtime enforces a default
+	     CSP of `script-src 'self'` whenever config.xml declares no
+	     <tizen:content-security-policy>, so a remote <script> is blocked on
+	     device — Hls ends up undefined and playback dies. Keeping it local also
+	     means the app plays the bundled playlist with no network at all. -->
+	<script src="js/hls.min.js"></script>
+	<!-- DASH (.mpd) channels, including the ClearKey-encrypted ones whose keys
+	     this playlist carries inline as #KODIPROP directives. Bundled for the
+	     same CSP reason as hls.js above. -->
+	<script src="js/dash.all.min.js"></script>
 	<script src="js/main.js"></script>
 </body>
 </html>
