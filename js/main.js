@@ -11,15 +11,27 @@ document.addEventListener('DOMContentLoaded', function () {
     var TOAST_MS = 3000;
     var FETCH_TIMEOUT_MS = 15000;
 
-    // Bundled locally (playlists/vmttv.m3u) rather than fetched over the
-    // network at runtime — the channel list then works even when the
-    // device/simulator has no route to that host. Individual channel streams
-    // still play from their own (live, external) servers, same as any
-    // playlist. VMTTV_URL is the same catalog upstream, offered as a one-tap
-    // quick-add in Settings for when the bundled snapshot has gone stale.
-    var DEFAULT_PLAYLIST = { id: 'default', name: 'VMT TV (Việt Nam)', url: 'playlists/vmttv.m3u' };
-
+    // The default playlist fetches the upstream catalog and falls back to the
+    // bundled snapshot when the device cannot reach it. Upstream is rewritten
+    // every few minutes, so a bundled-only default goes stale almost at once —
+    // the snapshot shipped here was already 5 entries behind upstream a day
+    // after it was taken. The snapshot still matters: it is what makes the
+    // channel list work with no network at all.
     var VMTTV_URL = 'https://raw.githubusercontent.com/vuminhthanh12/vuminhthanh12/refs/heads/main/vmttv';
+    var VMTTV_BUNDLED = 'playlists/vmttv.m3u';
+
+    var DEFAULT_PLAYLIST = {
+        id: 'default',
+        name: 'VMT TV (Việt Nam)',
+        url: VMTTV_URL,
+        fallbackUrl: VMTTV_BUNDLED
+    };
+
+    // One-tap additions offered in Settings. Each is hidden once a playlist
+    // with the same url is already in the list.
+    var SUGGESTED_PLAYLISTS = [
+        { name: 'Internet Archive — phim public domain', url: 'playlists/archive-org.m3u' }
+    ];
 
     // Category display order. The upstream playlist lists groups in no useful
     // order, and a plain alphabetical sort buries VTV/HTV/SCTV underneath the
@@ -495,8 +507,16 @@ document.addEventListener('DOMContentLoaded', function () {
         });
     }
 
-    function fetchPlaylistChannels(pl) {
-        return fetchWithTimeout(pl.url)
+    // Read from storage, so a playlist saved before fallbackUrl existed still
+    // gets one: the built-in entry takes it from the current constant rather
+    // than from whatever shape was persisted.
+    function playlistFallbackUrl(pl) {
+        if (pl.fallbackUrl) return pl.fallbackUrl;
+        return pl.id === DEFAULT_PLAYLIST.id ? DEFAULT_PLAYLIST.fallbackUrl : null;
+    }
+
+    function loadPlaylistText(pl, url) {
+        return fetchWithTimeout(url)
             .then(function (res) { if (!res.ok) throw new Error('HTTP ' + res.status); return res.text(); })
             .then(function (text) {
                 var parsed = parseM3U(text);
@@ -504,6 +524,17 @@ document.addEventListener('DOMContentLoaded', function () {
                 parsed.forEach(function (ch) { ch.playlistId = pl.id; ch.playlistName = pl.name; });
                 return parsed;
             });
+    }
+
+    function fetchPlaylistChannels(pl) {
+        return loadPlaylistText(pl, pl.url).catch(function (err) {
+            var fallback = playlistFallbackUrl(pl);
+            if (!fallback || fallback === pl.url) throw err;
+            // Covers both a dead network and an upstream that answered with
+            // something unparseable; either way the bundled copy still works.
+            console.warn('Playlist "' + pl.name + '" failed (' + err.message + '); using ' + fallback);
+            return loadPlaylistText(pl, fallback);
+        });
     }
 
     function refreshActiveChannels(options) {
@@ -948,14 +979,15 @@ document.addEventListener('DOMContentLoaded', function () {
         addRow.addEventListener('click', function () { openAddPlaylistScreen(null); });
         list.appendChild(addRow);
 
-        if (!state.playlists.some(function (p) { return p.url === VMTTV_URL; })) {
-            var openChannelsRow = document.createElement('button');
-            openChannelsRow.className = 'playlist-row add-row';
-            openChannelsRow.tabIndex = -1;
-            openChannelsRow.textContent = '+ Thêm VMT TV (bản mới nhất online)';
-            openChannelsRow.addEventListener('click', addVmtTvPlaylist);
-            list.appendChild(openChannelsRow);
-        }
+        SUGGESTED_PLAYLISTS.forEach(function (entry) {
+            if (state.playlists.some(function (p) { return p.url === entry.url; })) return;
+            var row = document.createElement('button');
+            row.className = 'playlist-row add-row';
+            row.tabIndex = -1;
+            row.textContent = '+ ' + entry.name;
+            row.addEventListener('click', function () { addSuggestedPlaylist(entry); });
+            list.appendChild(row);
+        });
     }
 
     Focus.zones.playlistList = {
@@ -990,8 +1022,8 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
-    function addVmtTvPlaylist() {
-        var newPl = { id: 'pl_' + Date.now(), name: 'VMT TV (online)', url: VMTTV_URL };
+    function addSuggestedPlaylist(entry) {
+        var newPl = { id: 'pl_' + Date.now(), name: entry.name, url: entry.url };
         state.playlists.push(newPl);
         state.activePlaylistIds.push(newPl.id);
         savePlaylists();
@@ -1220,6 +1252,19 @@ document.addEventListener('DOMContentLoaded', function () {
         }
     }
 
+    // Hand the URL straight to the TV's own player. Used for HLS on Tizen and
+    // for any progressive file anywhere.
+    function playNativeSource(url) {
+        videoPlayer.src = url;
+        videoPlayer.addEventListener('loadedmetadata', function () { playVideo(); }, { once: true });
+        // The native player reports failure only through the element, so
+        // without this a dead stream (or a .flv entry this playlist also
+        // carries) would just sit on a black screen with no feedback.
+        videoPlayer.addEventListener('error', function () {
+            showToast('This channel could not be played');
+        }, { once: true });
+    }
+
     function startPlayback() {
         var ch = state.nowPlaying;
         if (!ch) return;
@@ -1283,7 +1328,17 @@ document.addEventListener('DOMContentLoaded', function () {
             return;
         }
 
-        if (!preferNative && typeof Hls !== 'undefined' && Hls.isSupported()) {
+        // A plain media file has to bypass hls.js entirely — it is not an HLS
+        // manifest, so loadSource would hand MSE something it cannot parse and
+        // leave a blob: src that never loads. Routing therefore follows the
+        // media type first and the platform second: off-device preferNative is
+        // false, and without this check the Internet Archive source's MP4s went
+        // to hls.js and sat at readyState 0.
+        var isProgressive = /\.(mp4|m4v|mov|webm|ogv|ogg|mp3|m4a)($|\?)/i.test(ch.url);
+
+        if (isProgressive || preferNative) {
+            playNativeSource(ch.url);
+        } else if (typeof Hls !== 'undefined' && Hls.isSupported()) {
             state.hls = new Hls();
             state.hls.loadSource(ch.url);
             state.hls.attachMedia(videoPlayer);
@@ -1296,14 +1351,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 else showToast('This channel could not be played');
             });
         } else if (nativeHls) {
-            videoPlayer.src = ch.url;
-            videoPlayer.addEventListener('loadedmetadata', function () { playVideo(); }, { once: true });
-            // The native player reports failure only through the element, so
-            // without this a dead stream (or a .mpd/.flv entry this playlist
-            // also carries) would just sit on a black screen with no feedback.
-            videoPlayer.addEventListener('error', function () {
-                showToast('This channel could not be played');
-            }, { once: true });
+            playNativeSource(ch.url);
         } else {
             showToast('HLS is not supported on this device');
             showOverlay();
