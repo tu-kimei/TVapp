@@ -144,9 +144,31 @@
 							<div class="now-playing-group" id="nowPlayingGroup"></div>
 						</div>
 					</div>
-					<button class="favorite-btn" id="favoriteBtn" tabindex="-1">
-						<span id="favoriteIcon">&#9734;</span><span>Favorite</span>
-					</button>
+					<div class="player-controls">
+						<button class="player-btn" id="playPauseBtn" tabindex="-1"
+							title="Play/Pause">
+							<span id="playPauseIcon">&#10074;&#10074;</span>
+						</button>
+						<!-- Position inside the stream's DVR window, which on these
+						     live channels is only ~30s wide — hence the "-Ns" label
+						     rather than a wall-clock duration. -->
+						<div class="dvr" id="dvr">
+							<div class="dvr-track"><div class="dvr-fill" id="dvrFill"></div></div>
+							<div class="dvr-label" id="dvrLabel">LIVE</div>
+						</div>
+						<button class="favorite-btn" id="favoriteBtn" tabindex="-1">
+							<span id="favoriteIcon">&#9734;</span><span>Favorite</span>
+						</button>
+					</div>
+					<p class="player-hint">&#9664;&#9654; seek 10s &nbsp;&middot;&nbsp;
+						OK play/pause &nbsp;&middot;&nbsp; &#9660; channels &nbsp;&middot;&nbsp;
+						&#9650; controls</p>
+				</div>
+
+				<!-- Channels from the same category, opened with the Down key. -->
+				<div class="channel-strip" id="channelStrip" hidden>
+					<h2 class="strip-title" id="stripTitle">Channels</h2>
+					<div class="strip-row" id="stripRow"></div>
 				</div>
 				<div class="toast" id="toast"></div>
 			</section>

@@ -2,8 +2,13 @@
    Base — true black, fixed 1920x1080 TV canvas.
    NOTE: this TV's WebKit does not support CSS Grid, aspect-ratio, gap, or
    inset — every rule below intentionally avoids them in favor of flexbox +
-   fixed sizes, the padding-bottom aspect-ratio trick, margins, and explicit
-   top/right/bottom/left.
+   fixed sizes, margins, and explicit top/right/bottom/left.
+   The padding-bottom aspect-ratio trick does NOT work here either: inside a
+   wrapping flex row this engine treats the containing block as indefinitely
+   sized, so `width: 100%` falls back to the background image's intrinsic
+   width and the percentage padding then scales off that. Aspect-ratio boxes
+   are therefore written as explicit pixel width/height pairs (see
+   .tile-thumb).
    ========================================================================== */
 * {
 	box-sizing: border-box;
@@ -330,6 +335,11 @@ button {
 
 .channel-tile {
 	width: 260px;
+	/* Without this the tiles are shrinkable flex items, so any row whose tiles
+	   plus margins overrun the container gets squeezed — and the squeezed rows
+	   then differ in width from the rest, which is exactly the uneven-thumbnail
+	   effect. Fixed width only means fixed if it cannot shrink. */
+	flex-shrink: 0;
 	margin-right: 24px;
 	margin-bottom: 28px;
 	display: flex;
@@ -342,12 +352,19 @@ button {
 	margin-bottom: 0;
 }
 
-/* 16:9 box using the padding-bottom trick since aspect-ratio isn't supported */
+/* 16:9 box in explicit pixels, NOT width:100% + padding-bottom.
+   Measured on the device: with `width: 100%` this engine resolves the
+   percentage against a container it treats as indefinitely sized inside the
+   wrapping flex row, then falls back to the background image's intrinsic
+   width — so every tile came out a different size (60 tiles produced 41
+   distinct boxes, from 23x13 to 683x384) and they overlapped each other.
+   Pinning height alone did not help; the width is what has to be definite.
+   Tile widths are fixed anyway, so a percentage aspect box buys nothing.
+   Keep these in sync with the .channel-tile widths: 260 x 9/16 = 146. */
 .tile-thumb {
 	position: relative;
-	width: 100%;
-	height: 0;
-	padding-bottom: 56.25%;
+	width: 260px;
+	height: 146px;
 	background-color: #111111;
 	background-repeat: no-repeat;
 	background-position: center;
@@ -903,4 +920,119 @@ keyframes blink { 50% {
 .toast.visible {
 	opacity: 1;
 	transform: translateX(-50%) translateY(0);
+}
+/* ==========================================================================
+   Player controls — play/pause, DVR position, favourite
+   ========================================================================== */
+.player-controls {
+	display: flex;
+	align-items: center;
+	gap: 24px;
+	margin-top: 22px;
+}
+
+.player-btn {
+	width: 64px;
+	height: 64px;
+	border-radius: 50%;
+	background: rgba(255, 255, 255, 0.14);
+	color: #ffffff;
+	font-size: 22px;
+	display: flex;
+	align-items: center;
+	justify-content: center;
+	flex-shrink: 0;
+}
+
+.player-btn.focused {
+	outline: none;
+	background: #ffffff;
+	color: #000000;
+	box-shadow: 0 0 0 3px #ffffff, 0 0 24px rgba(255, 255, 255, 0.5);
+}
+
+.dvr {
+	display: flex;
+	align-items: center;
+	gap: 14px;
+	flex: 1;
+	min-width: 0;
+}
+
+.dvr-track {
+	flex: 1;
+	height: 6px;
+	border-radius: 3px;
+	background: rgba(255, 255, 255, 0.25);
+	overflow: hidden;
+}
+
+.dvr-fill {
+	height: 100%;
+	width: 0;
+	background: #e31c3d;
+}
+
+.dvr-label {
+	font-size: 17px;
+	font-variant-numeric: tabular-nums;
+	color: #d8d8d8;
+	white-space: nowrap;
+	flex-shrink: 0;
+}
+
+.player-hint {
+	margin-top: 14px;
+	font-size: 15px;
+	color: #8a8a8a;
+}
+
+/* ==========================================================================
+   Player channel strip — same-category channels, opened with Down
+   ========================================================================== */
+.channel-strip {
+	position: absolute;
+	left: 0;
+	right: 0;
+	bottom: 0;
+	padding: 24px 48px 30px;
+	background: linear-gradient(to top, rgba(0, 0, 0, 0.96), rgba(0, 0, 0, 0.72) 70%, transparent);
+	z-index: 3;
+}
+
+.strip-title {
+	font-size: 22px;
+	font-weight: 700;
+	color: #ffffff;
+	margin-bottom: 14px;
+}
+
+/* Scrolls sideways rather than wrapping: the strip sits over live video, so it
+   has to keep a fixed height no matter how many channels the category holds. */
+.strip-row {
+	display: flex;
+	gap: 18px;
+	overflow-x: auto;
+	padding-bottom: 6px;
+}
+
+.strip-row .channel-tile {
+	width: 200px;
+	flex-shrink: 0;
+}
+
+/* Narrower tiles here, so the thumbnail box needs its own explicit pair —
+   200 x 9/16 = 113. See the note on .tile-thumb for why these are in pixels. */
+.strip-row .tile-thumb {
+	width: 200px;
+	height: 113px;
+}
+
+.strip-row .channel-tile.now-playing-tile .tile-name {
+	color: #ffffff;
+	font-weight: 700;
+}
+
+.strip-row .channel-tile.now-playing-tile .tile-thumb {
+	box-shadow: inset 0 0 0 3px #e31c3d;
 }

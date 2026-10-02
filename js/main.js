@@ -65,6 +65,7 @@ document.addEventListener('DOMContentLoaded', function () {
         hls: null,
         dash: null,
         stallTimeoutId: null,
+        durationBaseline: null,   // first duration seen for the current channel
         overlayTimeoutId: null,
         toastTimeoutId: null,
         keyboardBuffer: 'http://'
@@ -806,7 +807,7 @@ document.addEventListener('DOMContentLoaded', function () {
         var thumb = document.createElement('div');
         thumb.className = 'tile-thumb';
         if (ch.logo) {
-            thumb.style.backgroundImage = 'url(' + JSON.stringify(ch.logo) + ')';
+            applyThumbImage(thumb, ch.logo, ch.name);
         } else {
             thumb.appendChild(fallbackLetter(ch.name));
         }
@@ -837,6 +838,37 @@ document.addEventListener('DOMContentLoaded', function () {
             ? function () { showToast('This channel\'s format is not supported'); }
             : onClick);
         return tile;
+    }
+
+    // Fit artwork into the fixed 16:9 thumbnail box so tiles read as one size.
+    // One background-size cannot serve this playlist: measured across it the
+    // ratios run 0.74 to 3.61. `contain` leaves the film stills in LIVE EVENTS
+    // (1.50–1.78) floating with side bars, while plain `cover` would shave 37%
+    // off the banner-shaped station logos and cut their wordmarks in half. So
+    // crop when the loss is small — true for 89% of the playlist, and at most
+    // 10% for LIVE EVENTS — and fit the whole image when cropping would eat a
+    // quarter of it.
+    var THUMB_BOX_RATIO = 16 / 9;
+    var THUMB_MAX_CROP = 0.25;
+
+    function applyThumbImage(thumb, url, name) {
+        var probe = new Image();
+        probe.onload = function () {
+            var ratio = probe.naturalWidth / probe.naturalHeight;
+            if (!ratio || !isFinite(ratio)) ratio = THUMB_BOX_RATIO;
+            var loss = ratio > THUMB_BOX_RATIO
+                ? 1 - THUMB_BOX_RATIO / ratio
+                : 1 - ratio / THUMB_BOX_RATIO;
+            thumb.style.backgroundSize = loss <= THUMB_MAX_CROP ? 'cover' : 'contain';
+            // Set the image only once it has loaded, so the box never shows a
+            // half-painted logo at the wrong background-size.
+            thumb.style.backgroundImage = 'url(' + JSON.stringify(url) + ')';
+        };
+        probe.onerror = function () {
+            // Dead logo URL — show the letter rather than an empty dark box.
+            thumb.appendChild(fallbackLetter(name));
+        };
+        probe.src = url;
     }
 
     function liveBadge() {
@@ -1178,6 +1210,7 @@ document.addEventListener('DOMContentLoaded', function () {
 
     function destroyPlayers() {
         clearStallWatchdog();
+        state.durationBaseline = null;
         if (state.hls) { state.hls.destroy(); state.hls = null; }
         if (state.dash) {
             // reset() detaches the media element too, which matters because the
@@ -1254,7 +1287,7 @@ document.addEventListener('DOMContentLoaded', function () {
             state.hls = new Hls();
             state.hls.loadSource(ch.url);
             state.hls.attachMedia(videoPlayer);
-            state.hls.on(Hls.Events.MANIFEST_PARSED, function () { videoPlayer.play(); });
+            state.hls.on(Hls.Events.MANIFEST_PARSED, function () { playVideo(); });
             state.hls.on(Hls.Events.ERROR, function (event, data) {
                 console.error('HLS.js error:', data);
                 if (!data.fatal) return;
@@ -1264,7 +1297,7 @@ document.addEventListener('DOMContentLoaded', function () {
             });
         } else if (nativeHls) {
             videoPlayer.src = ch.url;
-            videoPlayer.addEventListener('loadedmetadata', function () { videoPlayer.play(); }, { once: true });
+            videoPlayer.addEventListener('loadedmetadata', function () { playVideo(); }, { once: true });
             // The native player reports failure only through the element, so
             // without this a dead stream (or a .mpd/.flv entry this playlist
             // also carries) would just sit on a black screen with no feedback.
@@ -1294,24 +1327,233 @@ document.addEventListener('DOMContentLoaded', function () {
         toggleFavorite(state.nowPlaying);
     });
 
-    Focus.zones.playerFavorite = {
-        getMatrix: function () { return [[document.getElementById('favoriteBtn')]]; }
+    // An empty matrix on purpose: Focus.apply() clears the highlight and bails,
+    // which is the "watching, nothing selected" state the player starts in and
+    // what lets Left/Right mean seek rather than button-to-button movement.
+    Focus.zones.playerIdle = {
+        getMatrix: function () { return []; }
     };
+
+    Focus.zones.playerControls = {
+        getMatrix: function () {
+            return [[document.getElementById('playPauseBtn'), document.getElementById('favoriteBtn')]];
+        }
+    };
+
+    Focus.zones.playerStrip = {
+        getMatrix: function () { return [Array.prototype.slice.call(document.querySelectorAll('#stripRow .channel-tile'))]; }
+    };
+
+    // ==========================================================================
+    // Player channel strip — the rest of the current channel's category,
+    // reachable with Down without leaving playback.
+    // ==========================================================================
+    function isStripOpen() {
+        return !document.getElementById('channelStrip').hidden;
+    }
+
+    function openChannelStrip() {
+        var list = state.zapList || [];
+        if (!list.length) { showToast('No other channels in this category'); return; }
+
+        var row = document.getElementById('stripRow');
+        row.innerHTML = '';
+        document.getElementById('stripTitle').textContent =
+            state.zapContext === 'favorites' ? 'Favorites' : ((state.nowPlaying && state.nowPlaying.group) || 'Channels');
+
+        var currentIdx = 0;
+        list.forEach(function (ch, i) {
+            var tile = buildChannelTile(ch, function () {
+                closeChannelStrip();
+                playChannel(ch, state.zapContext);
+            });
+            if (state.nowPlaying && ch.url === state.nowPlaying.url) {
+                tile.classList.add('now-playing-tile');
+                currentIdx = i;
+            }
+            row.appendChild(tile);
+        });
+
+        document.getElementById('channelStrip').hidden = false;
+        // Open on the channel already playing, so Left/Right steps to its
+        // neighbours rather than starting from the far end of a long category.
+        Focus.setZone('playerStrip', 0, currentIdx);
+    }
+
+    function closeChannelStrip() {
+        document.getElementById('channelStrip').hidden = true;
+        document.getElementById('stripRow').innerHTML = '';
+        if (document.getElementById('screen-player').classList.contains('active')) {
+            Focus.setZone('playerIdle', 0, 0);
+        }
+    }
+
+    // ==========================================================================
+    // Player transport — play/pause, seek, position readout
+    //
+    // Two very different kinds of stream come through the same <video>:
+    //   VOD   — the "LIVE EVENTS" group is 59 films. duration is the whole
+    //           film and seekable starts at 0, so scrubbing works normally.
+    //   Live  — the broadcast channels expose a ~30s sliding DVR window
+    //           (measured: seekable [[7.7, 38.4]] on VTV1). Seeking is possible
+    //           but only inside that window, and the window keeps moving: a
+    //           seek to its very start is outside it a few seconds later and
+    //           the picture stalls. Hence SEEK_EDGE_MARGIN_SEC.
+    // The discriminator is seekable.start: live windows have slid past 0,
+    // VOD always begins there.
+    // ==========================================================================
+    var SEEK_STEP_SEC = 10;
+    // Keep this far clear of seekable.start on a live stream. The window slides
+    // forward about a second per second, and a seek takes a few seconds to
+    // settle, so a small margin is not enough: a 3s margin measured on the TV
+    // put the playhead at 18.4s against a window that had already moved to
+    // start at 19.2s — behind the window, which stalls. 8s survives the slide
+    // and still leaves ~20s of usable rewind in a 30s window.
+    var SEEK_EDGE_MARGIN_SEC = 8;
+    var LIVE_EDGE_SEC = 5;
+
+    function seekRange() {
+        var sk = videoPlayer.seekable;
+        if (!sk || !sk.length) return null;
+        return { start: sk.start(0), end: sk.end(sk.length - 1) };
+    }
+
+    // Live vs VOD cannot be read off seekable alone, because the answer depends
+    // on which player is driving: the TV's native player exposes a live stream
+    // as an absolute sliding window (seekable [[7.7, 38.4]] — start has moved
+    // off zero), while hls.js numbers its MSE timeline from zero and simply
+    // grows it, so a live channel there looks exactly like a film. Duration
+    // growth settles it in either case: a live duration keeps climbing, a VOD
+    // one is announced once and never changes.
+    function isVodStream() {
+        var r = seekRange();
+        if (!r) return false;
+        if (r.start > 1) return false;
+        if (!isFinite(videoPlayer.duration)) return false;
+        if (state.durationBaseline !== null && videoPlayer.duration - state.durationBaseline > 2) return false;
+        return true;
+    }
+
+    videoPlayer.addEventListener('durationchange', function () {
+        if (state.durationBaseline === null && isFinite(videoPlayer.duration) && videoPlayer.duration > 0) {
+            state.durationBaseline = videoPlayer.duration;
+        }
+    });
+
+    function formatTime(sec) {
+        if (!isFinite(sec) || sec < 0) sec = 0;
+        var s = Math.floor(sec % 60), m = Math.floor(sec / 60) % 60, h = Math.floor(sec / 3600);
+        var mm = (h && m < 10 ? '0' : '') + m;
+        return (h ? h + ':' : '') + mm + ':' + (s < 10 ? '0' : '') + s;
+    }
+
+    function seekBy(delta) {
+        var r = seekRange();
+        if (!r) { showToast('This channel cannot be seeked'); return; }
+
+        var lo = isVodStream() ? 0 : r.start + SEEK_EDGE_MARGIN_SEC;
+        var hi = Math.max(lo, r.end - 1);
+        if (hi - lo < 1) { showToast('This channel cannot be seeked'); return; }
+
+        var target = Math.min(hi, Math.max(lo, videoPlayer.currentTime + delta));
+        videoPlayer.currentTime = target;
+        updatePlayerProgress();
+        showOverlay();
+    }
+
+    function updatePlayerProgress() {
+        var fill = document.getElementById('dvrFill');
+        var label = document.getElementById('dvrLabel');
+        var r = seekRange();
+        if (!r || r.end - r.start < 1) {
+            fill.style.width = '100%';
+            label.textContent = 'LIVE';
+            return;
+        }
+
+        var pos = Math.min(r.end, Math.max(r.start, videoPlayer.currentTime));
+        fill.style.width = ((pos - r.start) / (r.end - r.start) * 100).toFixed(1) + '%';
+
+        if (isVodStream()) {
+            label.textContent = formatTime(pos) + ' / ' + formatTime(r.end);
+        } else {
+            var behind = Math.round(r.end - pos);
+            label.textContent = behind <= LIVE_EDGE_SEC ? 'LIVE' : '-' + behind + 's LIVE';
+        }
+    }
+
+    // play() returns a promise that rejects routinely — AbortError whenever a
+    // channel change interrupts a pending play, NotSupportedError when the
+    // source turns out to be unplayable. Unhandled, each one surfaces as an
+    // "Uncaught (in promise)" in the TV log and buries real errors.
+    function playVideo() {
+        var pending = videoPlayer.play();
+        if (pending && pending.catch) {
+            pending.catch(function (e) {
+                if (e && e.name === 'AbortError') return;
+                console.warn('play() rejected:', e && e.name, e && e.message);
+            });
+        }
+    }
+
+    function setPlayPauseIcon() {
+        // Shows the action the button performs, not the current state.
+        document.getElementById('playPauseIcon').innerHTML = videoPlayer.paused ? '&#9654;' : '&#10074;&#10074;';
+    }
+
+    videoPlayer.addEventListener('timeupdate', updatePlayerProgress);
+    videoPlayer.addEventListener('play', setPlayPauseIcon);
+    videoPlayer.addEventListener('pause', setPlayPauseIcon);
+
+    // Last-resort recovery for the sliding window. Even with the margin above,
+    // a slow seek or a long buffering pause can leave the playhead behind
+    // seekable.start, and from there the stream never recovers on its own — it
+    // just sits there. Snapping forward costs the viewer the rewind they asked
+    // for, which is still better than a frozen picture.
+    videoPlayer.addEventListener('waiting', function () {
+        var r = seekRange();
+        if (!r || isVodStream()) return;
+        if (videoPlayer.currentTime < r.start) {
+            videoPlayer.currentTime = Math.min(r.end - 1, r.start + SEEK_EDGE_MARGIN_SEC);
+        }
+    });
 
     function showOverlay() {
         var overlay = document.getElementById('playerOverlay');
         overlay.classList.add('visible');
-        Focus.setZone('playerFavorite', 0, 0);
+        setPlayPauseIcon();
+        updatePlayerProgress();
+        // Focus nothing by default, so Left/Right reach seekBy instead of
+        // walking between the overlay's buttons. Up moves into the controls.
+        if (!isStripOpen() && Focus.currentZone !== 'playerControls') Focus.setZone('playerIdle', 0, 0);
         if (state.overlayTimeoutId) clearTimeout(state.overlayTimeoutId);
-        state.overlayTimeoutId = setTimeout(function () { overlay.classList.remove('visible'); }, OVERLAY_HIDE_MS);
+        state.overlayTimeoutId = setTimeout(function () {
+            overlay.classList.remove('visible');
+            if (Focus.currentZone === 'playerControls') Focus.setZone('playerIdle', 0, 0);
+        }, OVERLAY_HIDE_MS);
     }
 
     function togglePlayPause() {
-        if (videoPlayer.paused) videoPlayer.play(); else videoPlayer.pause();
+        if (videoPlayer.paused) {
+            // A live stream paused for longer than its DVR window leaves the
+            // playhead behind seekable.start, where resuming just stalls — jump
+            // back to the live edge instead.
+            var r = seekRange();
+            if (r && !isVodStream() && videoPlayer.currentTime < r.start) {
+                videoPlayer.currentTime = Math.max(r.start + SEEK_EDGE_MARGIN_SEC, r.end - LIVE_EDGE_SEC);
+            }
+            playVideo();
+        } else {
+            videoPlayer.pause();
+        }
+        setPlayPauseIcon();
         showOverlay();
     }
 
+    document.getElementById('playPauseBtn').addEventListener('click', togglePlayPause);
+
     function exitPlayerToGrid() {
+        closeChannelStrip();
         destroyPlayers();
         videoPlayer.removeAttribute('src');
         videoPlayer.load();
@@ -1359,6 +1601,46 @@ document.addEventListener('DOMContentLoaded', function () {
             }
         }
 
+        // The player screen reassigns the D-pad: there is only ever one
+        // focusable control there, so plain Focus.move would waste Left/Right
+        // on nothing. Instead Left/Right seek while nothing is selected, Up
+        // reaches the transport buttons, and Down opens the category strip.
+        if (onPlayer) {
+            var zone = Focus.currentZone;
+            switch (event.keyCode) {
+                case KEYCODE.UP:
+                    if (isStripOpen()) { closeChannelStrip(); showOverlay(); return; }
+                    showOverlay();
+                    Focus.setZone('playerControls', 0, 0);
+                    return;
+                case KEYCODE.DOWN:
+                    if (isStripOpen()) return;
+                    if (zone === 'playerControls') { Focus.setZone('playerIdle', 0, 0); return; }
+                    openChannelStrip();
+                    return;
+                case KEYCODE.LEFT:
+                    if (zone === 'playerControls' || zone === 'playerStrip') { Focus.move('left'); return; }
+                    seekBy(-SEEK_STEP_SEC);
+                    return;
+                case KEYCODE.RIGHT:
+                    if (zone === 'playerControls' || zone === 'playerStrip') { Focus.move('right'); return; }
+                    seekBy(SEEK_STEP_SEC);
+                    return;
+                case KEYCODE.ENTER:
+                    if (zone === 'playerControls' || zone === 'playerStrip') { Focus.select(); return; }
+                    togglePlayPause();
+                    return;
+                case KEYCODE.BACK:
+                    if (isStripOpen()) { closeChannelStrip(); return; }
+                    handleBack();
+                    return;
+                case KEYCODE.CH_UP: zapChannel(1); return;
+                case KEYCODE.CH_DOWN: zapChannel(-1); return;
+                case KEYCODE.MEDIA_PLAY_PAUSE: togglePlayPause(); return;
+                default: return;
+            }
+        }
+
         switch (event.keyCode) {
             case KEYCODE.UP: Focus.move('up'); break;
             case KEYCODE.DOWN: Focus.move('down'); break;
@@ -1366,9 +1648,8 @@ document.addEventListener('DOMContentLoaded', function () {
             case KEYCODE.RIGHT: Focus.move('right'); break;
             case KEYCODE.ENTER: Focus.select(); break;
             case KEYCODE.BACK: handleBack(); break;
-            case KEYCODE.CH_UP: if (onPlayer) zapChannel(1); break;
-            case KEYCODE.CH_DOWN: if (onPlayer) zapChannel(-1); break;
-            case KEYCODE.MEDIA_PLAY_PAUSE: if (onPlayer) togglePlayPause(); break;
+            // Channel Up/Down and Play/Pause only mean anything on the player,
+            // which returns above before reaching this switch.
         }
     });
 
