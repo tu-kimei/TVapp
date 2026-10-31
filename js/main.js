@@ -1279,17 +1279,20 @@ document.addEventListener('DOMContentLoaded', function () {
         logoEl.style.backgroundImage = ch.logo ? ('url(' + JSON.stringify(ch.logo) + ')') : '';
         updateFavoriteButton();
 
-        // On Tizen, prefer the TV's own player: it decodes HLS in hardware,
-        // and hls.js would instead feed the stream through MSE as a blob: URL —
-        // which the platform refuses outright ("Media load rejected by URL
-        // safety check") unless media-src names blob:, and costs CPU even when
-        // allowed. Off-device this has to stay hls.js: desktop Chrome reports
-        // "maybe" from canPlayType for HLS but cannot actually play it.
+        // HLS always routes through hls.js, including on Tizen. The native
+        // player was faster when the playlist used plain FPT URLs (short,
+        // no redirect), but the current upstream has moved to proxies like
+        // freem3u.xyz that redirect to tv360.vn with a long JWT token in the
+        // path: measured on this TV, the native player sits at readyState 0
+        // and 0x0 for those, while hls.js plays them at 1920x1080. hls.js
+        // fetches and parses the manifest itself, so the token redirect never
+        // reaches the native pipeline. The CPU cost of MSE is worth it to
+        // keep channels playable.
         // The `typeof` guard matters on both paths — a bare `Hls` reference
         // throws if the script ever fails to load, killing playback before the
-        // native branch below can run.
+        // native fallback below can run.
         var nativeHls = !!videoPlayer.canPlayType('application/vnd.apple.mpegurl');
-        var preferNative = nativeHls && !!window.tizen;
+        var preferNative = false;
 
         // DASH has to go through dash.js even on Tizen: the TV reports "maybe"
         // from canPlayType('application/dash+xml'), but handing an .mpd straight
