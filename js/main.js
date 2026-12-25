@@ -12,24 +12,29 @@ document.addEventListener('DOMContentLoaded', function () {
     var FETCH_TIMEOUT_MS = 15000;
 
     // The default playlist fetches the upstream catalog and falls back to the
-    // bundled snapshot when the device cannot reach it. Upstream is rewritten
-    // every few minutes, so a bundled-only default goes stale almost at once —
-    // the snapshot shipped here was already 5 entries behind upstream a day
-    // after it was taken. The snapshot still matters: it is what makes the
-    // channel list work with no network at all.
-    var VMTTV_URL = 'https://raw.githubusercontent.com/vuminhthanh12/vuminhthanh12/refs/heads/main/vmttv';
-    var VMTTV_BUNDLED = 'playlists/vmttv.m3u';
+    // bundled snapshot when the device cannot reach it. The snapshot is what
+    // makes the channel list work with no network at all.
+    // iptv-org's Vietnam list replaced the VMT TV playlist, which had moved
+    // most VTV/HTV entries behind freem3u.xyz and vmttv.dpdns.org proxies:
+    // the first answered 502 for every channel, the second flipped between a
+    // working tv360 redirect and 404. Measured on this TV with hls.js, the
+    // iptv-org VTV1 and VTV3 entries played (1080p and 576p).
+    var IPTV_ORG_VN_URL = 'https://iptv-org.github.io/iptv/countries/vn.m3u';
+    var IPTV_ORG_VN_BUNDLED = 'playlists/iptv-org-vn.m3u';
 
     var DEFAULT_PLAYLIST = {
         id: 'default',
-        name: 'VMT TV (Việt Nam)',
-        url: VMTTV_URL,
-        fallbackUrl: VMTTV_BUNDLED
+        name: 'iptv-org (Việt Nam)',
+        url: IPTV_ORG_VN_URL,
+        fallbackUrl: IPTV_ORG_VN_BUNDLED
     };
 
     // One-tap additions offered in Settings. Each is hidden once a playlist
     // with the same url is already in the list.
     var SUGGESTED_PLAYLISTS = [
+        // Auto-updated daily; its VTV1-VTV9 entries also played on this TV and
+        // serve as a second source when an iptv-org link dies.
+        { name: 'All-In-One IPTV (Việt Nam)', url: 'https://raw.githubusercontent.com/khanh71/All-In-One-IPTV/main/http-iptv.m3u' },
         { name: 'Internet Archive — phim public domain', url: 'playlists/archive-org.m3u' }
     ];
 
@@ -436,6 +441,9 @@ document.addEventListener('DOMContentLoaded', function () {
         if (builtIn && builtIn.url !== DEFAULT_PLAYLIST.url) {
             builtIn.url = DEFAULT_PLAYLIST.url;
             builtIn.name = DEFAULT_PLAYLIST.name;
+            // playlistFallbackUrl prefers the stored value, so leaving the old
+            // one here would fall back to a snapshot of the previous playlist.
+            builtIn.fallbackUrl = DEFAULT_PLAYLIST.fallbackUrl;
             savePlaylists();
         }
 
@@ -564,6 +572,7 @@ document.addEventListener('DOMContentLoaded', function () {
                 else allChannels = allChannels.concat(r.channels);
             });
             state.channels = allChannels;
+            relinkFavorites();
             rebuildCategories();
             renderHero();
             renderFavoritesRow();
@@ -621,6 +630,39 @@ document.addEventListener('DOMContentLoaded', function () {
 
     function saveFavorites() {
         try { localStorage.setItem(FAVORITES_KEY, JSON.stringify(state.favorites)); } catch (e) { /* non-fatal */ }
+    }
+
+    // Favorites are keyed by stream URL, so when a playlist swaps a channel's
+    // URL (or the built-in playlist itself changes) the saved entry points at
+    // a dead link. Re-point it at the same-named channel from the same
+    // playlist. Names differ across sources ("VTV1" vs "VTV1 HD (720p)"), so
+    // they are compared without resolution and quality suffixes.
+    function favoriteNameKey(name) {
+        return (name || '').toLowerCase()
+            .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+            .replace(/\b(f?hd|sd|uhd|4k)\b/g, ' ')
+            .replace(/[^a-z0-9À-ỹ]+/g, '');
+    }
+
+    function relinkFavorites() {
+        var urls = {};
+        var byName = {};
+        state.channels.forEach(function (ch) {
+            urls[ch.url] = true;
+            var key = ch.playlistId + '|' + favoriteNameKey(ch.name);
+            if (!byName[key]) byName[key] = ch;
+        });
+        var changed = false;
+        state.favorites.forEach(function (f) {
+            if (urls[f.url]) return;
+            var match = byName[f.playlistId + '|' + favoriteNameKey(f.name)];
+            if (!match) return;
+            f.url = match.url;
+            f.logo = match.logo;
+            f.group = match.group;
+            changed = true;
+        });
+        if (changed) saveFavorites();
     }
 
     function visibleFavorites() {
