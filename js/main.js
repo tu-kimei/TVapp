@@ -523,13 +523,46 @@ document.addEventListener('DOMContentLoaded', function () {
         return pl.id === DEFAULT_PLAYLIST.id ? DEFAULT_PLAYLIST.fallbackUrl : null;
     }
 
+    // iptv-org groups by genre ("General", "Undefined"), which scatters the
+    // VTV/HTV channels across unrelated categories. Channels it tags as
+    // Vietnamese (tvg-id "<Name>.vn@<feed>") are regrouped by broadcaster
+    // instead, into the names CATEGORY_PRIORITY already pins to the front.
+    // Everything else keeps its upstream group, so playlists that already
+    // group by broadcaster are untouched.
+    var BROADCASTER_GROUPS = [
+        [/^VTV\s?\d/, 'VTV'],
+        [/^HTVC\b/, 'HTVC'],
+        [/^HTV/, 'HTV'],
+        [/^SCTV/, 'SCTV'],
+        // VTVcab rebranded its channels as "ON <name>".
+        [/^ON\s/, 'VTVcab']
+    ];
+    // Province stations are named "<Province> TV [n]" ("Can Tho TV 2",
+    // "HanoiTV1"); these national and brand channels share that shape.
+    // ("Lao Cai TV" is a province; "Lao SV TV" and "Lao-Thai TV" are not.)
+    var NOT_LOCAL_TV = /^(an ninh|tea|lao[\s-](sv|thai)|you|hi|tvb|box|music)/i;
+
+    function broadcasterGroup(ch) {
+        if (!/\.vn@/i.test(ch.tvgId)) return ch.group;
+        var name = ch.name.replace(/\([^)]*\)|\[[^\]]*\]/g, '').trim();
+        for (var i = 0; i < BROADCASTER_GROUPS.length; i++) {
+            if (BROADCASTER_GROUPS[i][0].test(name)) return BROADCASTER_GROUPS[i][1];
+        }
+        if (/TV\s?\d*$/.test(name) && !NOT_LOCAL_TV.test(name)) return 'Địa phương';
+        return ch.group;
+    }
+
     function loadPlaylistText(pl, url) {
         return fetchWithTimeout(url)
             .then(function (res) { if (!res.ok) throw new Error('HTTP ' + res.status); return res.text(); })
             .then(function (text) {
                 var parsed = parseM3U(text);
                 if (!parsed.length) throw new Error('No channels found');
-                parsed.forEach(function (ch) { ch.playlistId = pl.id; ch.playlistName = pl.name; });
+                parsed.forEach(function (ch) {
+                    ch.playlistId = pl.id;
+                    ch.playlistName = pl.name;
+                    ch.group = broadcasterGroup(ch);
+                });
                 return parsed;
             });
     }
